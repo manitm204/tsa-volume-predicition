@@ -15,6 +15,7 @@ Environment (set in .env or shell):
   TELEGRAM_CHAT_ID       Target chat/user ID
   KALSHI_BANKROLL        Total bankroll dollars (default: 250)
   KALSHI_AUTO_TRADING    "true"/"false" — whether live trading is enabled (default: true)
+  TSA_FETCH_FAILED       Set by run_daily_pipeline.sh when get_new_tsa.py fails; adds a stale-data warning
 
 Usage:
   python send_update.py            # build + send
@@ -51,7 +52,7 @@ AUTO_TRADING = os.environ.get("KALSHI_AUTO_TRADING", "true").lower() != "false"
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT  = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-THRESHOLDS = [2.30, 2.35, 2.40, 2.45, 2.50, 2.55, 2.60, 2.65, 2.70, 2.75, 2.80]
+THRESHOLDS = [2.20, 2.25, 2.30, 2.35, 2.40, 2.45, 2.50, 2.55, 2.60, 2.65, 2.70, 2.75, 2.80]
 # Show edge only when |edge| is at least this many percentage points
 EDGE_THRESHOLD_PCT = 3.0
 
@@ -396,6 +397,18 @@ def section_risk(exposure: float) -> str:
 
 
 # ── Message builder ────────────────────────────────────────────────────────
+def section_fetch_warning() -> str:
+    if not os.environ.get("TSA_FETCH_FAILED"):
+        return ""
+    last_date = pd.read_csv(TSA_DATA).iloc[-1, 0]
+    return "\n\n" + "\n".join([
+        f"⚠️ <b>TSA FETCH FAILED — data only through {last_date}</b>",
+        "This forecast is based on stale data.",
+        "Save the tsa.gov page from a browser, then run:",
+        "get_new_tsa.py --html [saved page]",
+    ])
+
+
 def build_message() -> str:
     today     = datetime.now(timezone.utc).strftime("%B %-d, %Y")
     portfolio = _fetch_portfolio()
@@ -403,7 +416,7 @@ def build_message() -> str:
     pos_text, exposure = section_positions(portfolio)
 
     parts = [
-        f"<b>TSA Kalshi Daily Update — {today}</b>",
+        f"<b>TSA Kalshi Daily Update — {today}</b>{section_fetch_warning()}",
         "",
         section_yesterday(),
         "",

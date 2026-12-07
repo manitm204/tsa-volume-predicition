@@ -10,7 +10,7 @@ Prediction pipeline:
   1. Tabular AutoGluon (autoregressive Monday chain for correct lag features)
   2. TS3 shadow model + yoy_delta (deterministic) for each predicted day
   3. Per-regime ensemble weights  (ensemble_experiment/normal_weight_search.py)
-  4. Weekly σ from ensemble OOF
+  4. Weekly σ from per-regime daily σ of the days left to predict
 
 Prerequisites:
     - Run autogluon_full.py first (trains model + generates OOF)
@@ -41,8 +41,6 @@ from autogluon.tabular import TabularPredictor
 from build_features import (
     load_master, build_features_from_df,
     get_feature_columns, TARGET_COL,
-    WEATHER_PATH as _WEATHER_PATH,
-    yoy_delta_trend_available_for_dates,
 )
 from production_router import (
     classify_regime, storm_alpha_for,
@@ -58,12 +56,10 @@ def _move_if_exists(src: Path, dst: Path) -> None:
         shutil.move(src, dst)
 
 EVAL_MODEL_DIR = Path("./output_autogluon_best/ag_final")
-OOF_PATH = Path("./output_autogluon_best/oof_predictions.csv")
 FEATURE_IMPORTANCE_PATH = Path("./output_autogluon_best/feature_importance.csv")
 SHADOW_MODELS_DIR = Path("./output_router_shadow/models")
-ENSEMBLE_OOF_PATH = Path("./ensemble_experiment/output/combined_oof.csv")
 
-DEFAULT_THRESHOLDS = [2.30, 2.35, 2.40, 2.45, 2.5, 2.55, 2.6, 2.65, 2.7, 2.75, 2.8]  # in millions
+DEFAULT_THRESHOLDS = [2.20, 2.25, 2.30, 2.35, 2.40, 2.45, 2.5, 2.55, 2.6, 2.65, 2.7, 2.75, 2.8]  # in millions
 TOP_N_DRIVERS = 5  # number of features to ablate for the dashboard explainability panel
 
 # Per-regime ensemble weights (tab, ts3, yoy_delta, anchor)
@@ -121,19 +117,24 @@ if _DYNAMIC_NORMAL_WEIGHTS_PATH.exists():
 
 PREDICTION_HISTORY_PATH = OUT_DIR / "prediction_history.csv"
 
-# Ratio applied to the weekly σ per regime. All 1.0: platt_regime.py's σ/A
-# divided a logistic slope into a σ that feeds norm.cdf. A calibrated Gaussian
-# already fits A≈1.7-1.8, so that shrank σ ~45% with no evidence (the probit
-# slope on the same OOF is ≈1). Kept in sync with daily_predict.py's REGIME_SIGMA.
-PLATT_RATIO = {
-    "NORMAL_YOY_UNAVAILABLE": 1.0,
-    "NORMAL_YOY_AVAILABLE":   1.0,
-    "SHOULDER_PRE":  1.0,
-    "SHOULDER_POST": 1.0,
-    "PEAK_HOLIDAY":  1.0,
-    "STORM":         1.0,
-    "STORM_ECHO":    1.0,
+# Daily σ of the ensemble residual per regime, from the Nov 2025-Nov 2026 tabular
+# OOF blended with run-time yoy_delta/anchor (SHOULDER_PRE measured as 50/50
+# tab/anchor). STORM had 2 days in that window, so it keeps its earlier σ.
+# STORM_ECHO shares NORMAL's. daily_predict.py imports this table; the
+# dashboard's PLATT_SIGMA holds a copy.
+REGIME_SIGMA = {
+    "NORMAL_YOY_UNAVAILABLE": 68_700,
+    "NORMAL_YOY_AVAILABLE":   68_700,
+    "SHOULDER_PRE":  99_300,
+    "SHOULDER_POST": 87_100,
+    "PEAK_HOLIDAY":  112_500,
+    "STORM":         85_228,
+    "STORM_ECHO":    68_700,
 }
+
+# Correlation between the misses of two days in the same week. Neighboring
+# normal days measure 0.29 and weekly totals imply 0.18-0.27.
+WEEKLY_RHO = 0.25
 
 ITEM_ID = "tsa"
 
@@ -265,143 +266,15 @@ def _route_day(target_date, tabular_pred, ts3_pred, yoy_delta_pred, feature_df):
 
 
 # ==========================================================================
-# Compute weekly uncertainty from ensemble OOF
+# Weekly uncertainty
 # ==========================================================================
-def _estimate_from_ensemble_oof():
-    """Weekly std and autocorrelation from ensemble OOF (combined_oof.csv)."""
-    oof = pd.read_csv(ENSEMBLE_OOF_PATH, parse_dates=["Date"])
-    weather = (
-        pd.read_csv(_WEATHER_PATH, parse_dates=["date"])
-        .rename(columns={"date": "Date"})[["Date", "vol_wtd_storm_impact"]]
-    )
-    oof = oof.merge(weather, on="Date", how="left")
-    oof["vol_wtd_storm_impact"] = oof["vol_wtd_storm_impact"].fillna(0.0)
-    oof["storm_impact_sq"]   = oof["vol_wtd_storm_impact"] ** 2
-    oof["storm_severe_flag"] = (oof["vol_wtd_storm_impact"] > 0.5).astype(int)
-
-    years    = sorted(oof["Date"].dt.year.unique())
-    holidays = get_major_holiday_dates(range(min(years) - 1, max(years) + 2))
-    prior_next = oof["Date"].apply(
-        lambda d: pd.Series(days_to_prior_and_next_major(d, holidays),
-                            index=["days_to_prior_major", "days_to_next_major"])
-    )
-    oof[["days_to_prior_major", "days_to_next_major"]] = prior_next
-    # NOTE: oof's pred_yoy_delta column (from yoy_delta_oof.py/combine_oof.py)
-    # is the UNGUARDED formula — no holiday-contamination zeroing, unlike the
-    # live feature (build_features.add_yoy_delta_feature). yoy_delta_trend_
-    # available below is still computed from the real holiday-adjacency
-    # guard, so NORMAL_YOY_AVAILABLE rows here get weighted assuming a
-    # cleaner yoy_delta signal than what pred_yoy_delta actually contains.
-    # Sigma estimation only, not the live point prediction — flagged rather
-    # than fixed, since correcting it means regenerating combined_oof.csv.
-    oof["yoy_delta_trend_available"] = yoy_delta_trend_available_for_dates(oof["Date"])
-    oof["regime"] = oof.apply(
-        lambda r: classify_regime(
-            storm_severe_flag=r["storm_severe_flag"],
-            storm_impact_sq=r["storm_impact_sq"],
-            days_to_prior_major=int(r["days_to_prior_major"]),
-            days_to_next_major=int(r["days_to_next_major"]),
-            yoy_delta_trend_available=int(r["yoy_delta_trend_available"]),
-        ), axis=1
-    )
-
-    # Apply ensemble weights per row (STORM → tabular fallback, no weather_anchor in OOF)
-    MODEL_COLS = ["pred_ag_tabular", "pred_ag_timeseries", "pred_yoy_delta", "pred_anchor_master"]
-    X = oof[MODEL_COLS].values.astype(float)
-    oof["pred_ensemble"] = 0.0
-    for regime, w in ENSEMBLE_WEIGHTS.items():
-        mask = oof["regime"] == regime
-        if not mask.any():
-            continue
-        if w is not None:
-            oof.loc[mask, "pred_ensemble"] = X[mask.values] @ np.array(w)
-        else:
-            oof.loc[mask, "pred_ensemble"] = oof.loc[mask, "pred_ag_tabular"]
-
-    oof["residual"] = oof["Volume"] - oof["pred_ensemble"]
-    oof_sorted      = oof.sort_values("Date").reset_index(drop=True)
-    residuals       = oof_sorted["residual"].values
-
-    daily_std = float(oof["residual"].std())
-
-    weekly_residuals = []
-    for i in range(len(residuals) - 6):
-        dates      = oof_sorted["Date"].iloc[i:i + 7].values
-        date_range = (dates[-1] - dates[0]).astype("timedelta64[D]").astype(int)
-        if date_range == 6:
-            weekly_residuals.append(np.sum(residuals[i:i + 7]))
-
-    weekly_total_std = np.std(weekly_residuals) if weekly_residuals else daily_std * 2.5
-
-    if len(residuals) > 2:
-        autocorr_1 = np.clip(np.corrcoef(residuals[:-1], residuals[1:])[0, 1], 0.0, 0.95)
-    else:
-        autocorr_1 = 0.4
-    alpha = 0.5 + 0.5 * autocorr_1
-
-    print(f"  Ensemble OOF ({len(oof)} days)")
-    print(f"  Daily residual std:  {daily_std:>10,.0f}")
-    print(f"  Weekly total std:    {weekly_total_std:>10,.0f}  ({len(weekly_residuals)} windows)")
-    print(f"  Weekly avg std:      {weekly_total_std / 7:>10,.0f}")
-    print(f"  Lag-1 autocorr:      {autocorr_1:>10.3f}")
-    print(f"  Scaling exponent:    {alpha:>10.3f}")
-
-    return weekly_total_std, alpha
-
-
-# ==========================================================================
-# Estimate weekly uncertainty from OOF residuals
-# ==========================================================================
-def estimate_weekly_uncertainty(oof_path=OOF_PATH):
-    """
-    Compute weekly total std and autocorrelation from OOF residuals.
-    Prefers ensemble OOF (combined_oof.csv) for tighter, regime-aware estimates.
-    Falls back to single-model OOF if ensemble OOF not found.
-    """
-    if ENSEMBLE_OOF_PATH.exists():
-        try:
-            return _estimate_from_ensemble_oof()
-        except Exception as exc:
-            print(f"  WARNING: ensemble OOF failed ({exc}), falling back to single-model OOF.")
-
-    if not oof_path.exists():
-        print(f"  WARNING: OOF not found at {oof_path}. Using fallback estimates.")
-        return 400_000, 0.65
-
-    oof = pd.read_csv(oof_path, parse_dates=["Date"])
-    pred_col = next((c for c in ["pred_autogluon", "pred_blend"] if c in oof.columns), None)
-    if pred_col is None:
-        print(f"  WARNING: No prediction column in OOF file.")
-        return 400_000, 0.65
-
-    oof["residual"] = oof[TARGET_COL] - oof[pred_col]
-    oof_sorted = oof.sort_values("Date").reset_index(drop=True)
-    residuals  = oof_sorted["residual"].values
-    daily_std  = oof["residual"].std()
-
-    weekly_residuals = []
-    for i in range(len(residuals) - 6):
-        dates      = oof_sorted["Date"].iloc[i:i + 7].values
-        date_range = (dates[-1] - dates[0]).astype("timedelta64[D]").astype(int)
-        if date_range == 6:
-            weekly_residuals.append(np.sum(residuals[i:i + 7]))
-
-    weekly_total_std = np.std(weekly_residuals) if weekly_residuals else daily_std * 2.5
-
-    if len(residuals) > 2:
-        autocorr_1 = np.clip(np.corrcoef(residuals[:-1], residuals[1:])[0, 1], 0.0, 0.95)
-    else:
-        autocorr_1 = 0.4
-    alpha = 0.5 + 0.5 * autocorr_1
-
-    print(f"  Single-model OOF ({len(oof)} days)")
-    print(f"  Daily residual std:  {daily_std:>10,.0f}")
-    print(f"  Weekly total std:    {weekly_total_std:>10,.0f}  ({len(weekly_residuals)} windows)")
-    print(f"  Weekly avg std:      {weekly_total_std / 7:>10,.0f}")
-    print(f"  Lag-1 autocorr:      {autocorr_1:>10.3f}")
-    print(f"  Scaling exponent:    {alpha:>10.3f}")
-
-    return weekly_total_std, alpha
+def weekly_avg_std_from_regimes(regimes):
+    """σ of the weekly average, given the regime of each day left to predict."""
+    n = len(regimes)
+    if n == 0:
+        return 0.0
+    total_var = sum(REGIME_SIGMA[r] ** 2 for r in regimes)
+    return float(np.sqrt(total_var * (1 + (n - 1) * WEEKLY_RHO))) / 7
 
 
 # ==========================================================================
@@ -527,7 +400,6 @@ def get_current_week_info(tsa_df):
 # Weekly forecast
 # ==========================================================================
 def weekly_forecast(predictor, master_df, raw_tsa_df, weather_df,
-                     weekly_total_std=None, alpha=0.65,
                      ts3=None, meta=None):
     shadow_available = ts3 is not None
     feature_cols = get_feature_columns(master_df)
@@ -664,13 +536,8 @@ def weekly_forecast(predictor, master_df, raw_tsa_df, weather_df,
     weekly_avg   = weekly_total / 7
 
     # ── Weekly uncertainty ────────────────────────────────────────────
-    if n_predict == 0:
-        weekly_avg_std = 0
-    elif weekly_total_std is not None:
-        scale = (n_predict / 7) ** alpha
-        weekly_avg_std = (weekly_total_std * scale) / 7
-    else:
-        weekly_avg_std = 80_000 * np.sqrt(n_predict) / 7
+    predicted_regimes = results_df.loc[results_df["status"] == "predicted", "regime"].tolist()
+    weekly_avg_std = weekly_avg_std_from_regimes(predicted_regimes)
 
     return results_df, weekly_avg, weekly_avg_std, n_actual, n_predict
 
@@ -828,12 +695,6 @@ def main():
         print(f"  Shadow model not found — falling back to tabular-only routing.")
         print(f"  Run train_shadow_models.py to enable full ensemble.")
 
-    # ── Uncertainty ───────────────────────────────────────────────────
-    print(f"\n{'=' * 82}")
-    print("Uncertainty (from OOF)")
-    print("=" * 82)
-    weekly_total_std, alpha = estimate_weekly_uncertainty()
-
     # ── Weekly forecast ───────────────────────────────────────────────
     print(f"\n{'=' * 82}")
     print("WEEKLY FORECAST")
@@ -841,18 +702,7 @@ def main():
 
     results_df, weekly_avg, weekly_avg_std, n_actual, n_predict = \
         weekly_forecast(predictor, master_df, raw_tsa_df, weather_df,
-                        weekly_total_std=weekly_total_std, alpha=alpha,
                         ts3=ts3, meta=meta)
-
-    # ── Platt-adjusted weekly σ ───────────────────────────────────────
-    weekly_avg_std_platt = weekly_avg_std
-    if weekly_avg_std > 0 and n_predict > 0:
-        predicted_regimes = [
-            r["regime"] for r in results_df.to_dict("records")
-            if r["status"] == "predicted"
-        ]
-        platt_ratio_avg = float(np.mean([PLATT_RATIO.get(r, 1.0) for r in predicted_regimes]))
-        weekly_avg_std_platt = weekly_avg_std * platt_ratio_avg
 
     # ── Summary ───────────────────────────────────────────────────────
     weekly_total = results_df["volume"].sum()
@@ -867,17 +717,13 @@ def main():
         print(f"  Predicted regimes:  {dict(regime_counts)}")
 
     if weekly_avg_std > 0:
-        print(f"\n  Weekly avg σ (raw ensemble OOF): {weekly_avg_std:>10,.0f}")
-        if weekly_avg_std_platt != weekly_avg_std:
-            platt_ratio_avg = weekly_avg_std_platt / weekly_avg_std
-            print(f"  Platt ratio (avg):               {platt_ratio_avg:>10.3f}")
-            print(f"  Weekly avg σ (Platt-adjusted):   {weekly_avg_std_platt:>10,.0f}  ← used for odds")
-        ci90_low  = weekly_avg - 1.645 * weekly_avg_std_platt
-        ci90_high = weekly_avg + 1.645 * weekly_avg_std_platt
-        print(f"  90% CI (Platt):     [{ci90_low/1e6:.4f}M — {ci90_high/1e6:.4f}M]")
+        print(f"\n  Weekly avg σ (regime):  {weekly_avg_std:>10,.0f}")
+        ci90_low  = weekly_avg - 1.645 * weekly_avg_std
+        ci90_high = weekly_avg + 1.645 * weekly_avg_std
+        print(f"  90% CI:             [{ci90_low/1e6:.4f}M — {ci90_high/1e6:.4f}M]")
 
     # ── Kalshi odds ───────────────────────────────────────────────────
-    compute_kalshi_odds(weekly_avg, weekly_avg_std_platt, args.thresholds)
+    compute_kalshi_odds(weekly_avg, weekly_avg_std, args.thresholds)
 
     # ── Save ──────────────────────────────────────────────────────────
     _move_if_exists(OUT_DIR / "weekly_forecast.csv", OUT_DIR / "prev_weekly_forecast.csv")
@@ -891,15 +737,13 @@ def main():
         "weekly_total":               weekly_total,
         "weekly_avg":                 weekly_avg,
         "weekly_avg_millions":        weekly_avg / 1e6,
-        "weekly_avg_std":             weekly_avg_std,             # raw ensemble OOF σ
+        "weekly_avg_std":             weekly_avg_std,
         "weekly_avg_std_millions":    weekly_avg_std / 1e6,
-        "weekly_avg_std_platt":       weekly_avg_std_platt,       # Platt-adjusted σ (used for odds)
-        "weekly_avg_std_platt_millions": weekly_avg_std_platt / 1e6,
     }])
 
     for t in args.thresholds:
-        if weekly_avg_std_platt > 0:
-            z = (t * 1e6 - weekly_avg) / weekly_avg_std_platt
+        if weekly_avg_std > 0:
+            z = (t * 1e6 - weekly_avg) / weekly_avg_std
             summary[f"p_over_{t}M"]  = 1 - stats.norm.cdf(z)
             summary[f"p_under_{t}M"] = stats.norm.cdf(z)
         else:

@@ -171,7 +171,7 @@ def _thresholds_from_summary(summary: dict) -> list[float]:
             thresholds.append(float(m.group(1)))
     return sorted(thresholds)
 
-THRESHOLDS = [2.30, 2.35, 2.40, 2.45, 2.50, 2.55, 2.60, 2.65, 2.70, 2.75, 2.80]  # fallback only
+THRESHOLDS = [2.20, 2.25, 2.30, 2.35, 2.40, 2.45, 2.50, 2.55, 2.60, 2.65, 2.70, 2.75, 2.80]  # fallback only
 EDGE_MIN   = 0.03
 KELLY_MIN_PCT = 0.05
 BANKROLL   = float(os.environ.get("KALSHI_BANKROLL", "250"))
@@ -225,15 +225,13 @@ if _dyn is not None:
     _order = _dyn["model_order"]
     ENSEMBLE_WEIGHTS["NORMAL"] = dict(zip(_order, _dyn["weights_tuple"]))
 
-# Re-fit 2026-09-22 against the corrected anchor_master/TS3 OOF (see
-# ENSEMBLE_WEIGHTS comment above). Kept in sync with daily_predict.py's
-# REGIME_SIGMA. sigma_eff equals sigma_raw: the old σ/A shrink mixed a logistic
-# slope into a Gaussian σ (see PLATT_RATIO in autogluon_predict.py).
+# Copy of autogluon_predict.py's REGIME_SIGMA (daily σ per regime); keep in sync.
+# sigma_eff equals sigma_raw.
 PLATT_SIGMA: dict[str, dict[str, int]] = {
-    "NORMAL":        {"sigma_raw": 67302,  "sigma_eff": 67302},
-    "SHOULDER_PRE":  {"sigma_raw": 93078,  "sigma_eff": 93078},
-    "SHOULDER_POST": {"sigma_raw": 82353,  "sigma_eff": 82353},
-    "PEAK_HOLIDAY":  {"sigma_raw": 123198, "sigma_eff": 123198},
+    "NORMAL":        {"sigma_raw": 68700,  "sigma_eff": 68700},
+    "SHOULDER_PRE":  {"sigma_raw": 99300,  "sigma_eff": 99300},
+    "SHOULDER_POST": {"sigma_raw": 87100,  "sigma_eff": 87100},
+    "PEAK_HOLIDAY":  {"sigma_raw": 112500, "sigma_eff": 112500},
     "STORM":         {"sigma_raw": 85228,  "sigma_eff": 85228},
 }
 
@@ -1456,12 +1454,12 @@ def mispricing():
     ]
 
     # ── My model overlay: Normal(weekly μ, days-left calibrated σ) ────────────
-    # σ uses the platt-calibrated weekly std so the model survival matches the
-    # model_prob the rest of the dashboard trades on. Survival space is exact;
+    # σ uses the weekly std so the model survival matches the model_prob the
+    # rest of the dashboard trades on. Survival space is exact;
     # the bell shows the model's true density (tighter than the market's).
     summary = _weekly_summary()
     model_mu = _safe(summary.get("weekly_avg_millions"))
-    model_sigma = _safe(summary.get("weekly_avg_std_platt_millions")) or _safe(summary.get("weekly_avg_std_millions"))
+    model_sigma = _safe(summary.get("weekly_avg_std_millions"))
     model_survival_curve = model_pdf_curve = model_survival_points = None
     if model_mu is not None and model_sigma and model_sigma > 0:
         model_survival_curve = [
