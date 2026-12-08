@@ -228,11 +228,14 @@ if _dyn is not None:
 # Copy of autogluon_predict.py's REGIME_SIGMA (daily σ per regime); keep in sync.
 # sigma_eff equals sigma_raw.
 PLATT_SIGMA: dict[str, dict[str, int]] = {
+    "NORMAL_YOY_UNAVAILABLE": {"sigma_raw": 68700, "sigma_eff": 68700},
+    "NORMAL_YOY_AVAILABLE":   {"sigma_raw": 68700, "sigma_eff": 68700},
     "NORMAL":        {"sigma_raw": 68700,  "sigma_eff": 68700},
     "SHOULDER_PRE":  {"sigma_raw": 99300,  "sigma_eff": 99300},
     "SHOULDER_POST": {"sigma_raw": 87100,  "sigma_eff": 87100},
     "PEAK_HOLIDAY":  {"sigma_raw": 112500, "sigma_eff": 112500},
     "STORM":         {"sigma_raw": 85228,  "sigma_eff": 85228},
+    "STORM_ECHO":    {"sigma_raw": 68700,  "sigma_eff": 68700},
 }
 
 
